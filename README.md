@@ -169,7 +169,7 @@ With `--oneshot <PNG_PATH>` the window renders once, saves a screenshot and exit
 | `--colors <#RRGGBB,...>` | 12 defaults | Series colors (empty = built-in palette) |
 | `--max-points <N>` | `5000` | Max rendered points per series (see note below) |
 | `--max-x-range <F>` | `120.0` | Max visible X range after proportion (see note below) |
-| `--marker-radius <F>` | `4.0` | Data point marker radius |
+| `--marker-radius <F>` | `4.0` | Data point marker radius. Where markers would overlap by more than half only one is drawn (zoom in, or lower the radius, to see every point marked); the tooltip still snaps to every point |
 | `--oneshot <PNG_PATH>` | | Render once, save a PNG screenshot, exit (see stdout status) |
 | `--oneshot-settings <TAB>` | | With `--oneshot`: also open the settings window on `display`, `files`, `window` or `command-line` and save it as `<PNG stem>-settings.png` |
 

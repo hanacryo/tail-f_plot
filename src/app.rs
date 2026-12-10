@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{PointerButton, Vec2b};
-use egui_plot::{Line, MarkerShape, Plot, PlotPoint, PlotPoints, PlotResponse, Points};
+use egui_plot::{Line, MarkerShape, Plot, PlotPoint, PlotPoints, PlotResponse, PlotTransform, Points};
 
 use crate::csv_watcher::{CsvWatcher, LoadPolicy};
 use crate::custom_legend::LegendEntry;
+use crate::decimate::{Scale, View};
 use crate::groups::GroupConfig;
 use crate::plot_state::{GroupView, PlotData, PlotMode};
 use crate::settings::SettingsWindow;
@@ -31,6 +32,32 @@ const Y_AXIS_MIN_WIDTH: f32 = 52.0;
 
 /// Auto-fit margin fraction (mimics egui_plot's native auto bounds feel)
 const AUTO_MARGIN: f64 = 0.05;
+
+/// How far beyond the visible range lines and markers are still prepared,
+/// as a fraction of the view's width / height on each side. What to draw is
+/// chosen with the view the plot had after the previous frame; the margin
+/// covers a pan made since.
+const CULL_MARGIN: f64 = 0.25;
+
+/// What a plot can show, by which its series are reduced (see decimate.rs).
+#[derive(Clone, Copy)]
+struct Shown {
+    scale: Scale,
+    /// The visible range plus `CULL_MARGIN`
+    kept: View,
+}
+
+/// Scale and visible range of `transform`, if it has usable ones (not
+/// before a plot's first layout, or with nothing to show).
+fn shown_by(transform: &PlotTransform) -> Option<(Scale, View)> {
+    let [dx, dy] = transform.dpos_dvalue();
+    let scale = Scale { x: dx.abs(), y: dy.abs() };
+    let bounds = transform.bounds();
+    let (min, max) = (bounds.min(), bounds.max());
+    let view = View { x: (min[0], max[0]), y: (min[1], max[1]) };
+    let usable = |v: f64| v.is_finite() && v > 0.0;
+    (usable(scale.x) && usable(scale.y) && view.is_valid()).then_some((scale, view))
+}
 
 /// `--oneshot`: capture anyway once this long has passed without the view
 /// settling (e.g. a file that never appears, an offset that never resolves).
@@ -831,17 +858,10 @@ impl eframe::App for PlotApp {
                     .y_axis_formatter(move |mark, range| {
                         let range_size = range.end() - range.start();
                         if is_log_scale {
+                            // As many digits as the grid line's own
+                            // subdivision has: 1e0, 2e0, 1.1e0, 1.25e0 ...
                             let real_value = 10_f64.powf(mark.value);
-                            let precision = if range_size >= 2.0 { 0 }
-                                else if range_size >= 1.0 { 1 }
-                                else if range_size >= 0.3 { 2 }
-                                else { 3 };
-                            let s = match precision {
-                                0 => format!("{:.0e}", real_value),
-                                1 => format!("{:.1e}", real_value),
-                                2 => format!("{:.2e}", real_value),
-                                _ => format!("{:.3e}", real_value),
-                            };
+                            let s = format!("{:.*e}", crate::log_grid::decimals(&mark), real_value);
                             if let Some(e_pos) = s.find('e') {
                                 let (mantissa, exp) = s.split_at(e_pos);
                                 let trimmed = mantissa.trim_end_matches('0').trim_end_matches('.');
@@ -865,6 +885,9 @@ impl eframe::App for PlotApp {
                         }
                     });
 
+                if is_log_scale {
+                    plot = plot.y_grid_spacer(crate::log_grid::marks);
+                }
                 if is_bottom {
                     plot = plot.x_axis_label(&self.x_axis_label);
                 }
@@ -875,8 +898,17 @@ impl eframe::App for PlotApp {
                 let pending_x = self.pending_x[r].take();
                 let pending_y = self.pending_y[r].take();
                 let y_fit = stack_y[r];
+                let pixels_per_point = f64::from(ui.ctx().pixels_per_point());
+                // The room a marker is given: half its width. Neighbouring
+                // markers may overlap by half; with a whole width each, the
+                // gaps between them looked too wide at some zoom levels.
+                let marker_spacing = f64::from(self.marker_radius.max(0.0));
+                let mut shown: Option<Shown> = None;
 
                 let response = plot.show(ui, |plot_ui| {
+                    shown = shown_by(plot_ui.transform())
+                        .map(|(scale, view)| Shown { scale, kept: view.expanded(CULL_MARGIN) });
+
                     // egui_plot's own auto-bounds are never used: auto-fit is
                     // done manually below. Its memory starts out (and returns
                     // after Home's reset) with native auto on, which would
@@ -968,27 +1000,70 @@ impl eframe::App for PlotApp {
                                 egui::Color32::from_rgba_unmultiplied(r, g, b, 204);
                             let marker_shape = MARKER_SHAPES[i % MARKER_SHAPES.len()];
 
-                            for (seg_idx, seg) in segments.iter().enumerate() {
+                            // Only what the screen can show is handed to the
+                            // plot: lines reduced per pixel column, markers
+                            // where they have room, nothing far outside the
+                            // view. The tooltip still snaps to every point.
+                            let mut markers: Vec<[f64; 2]> = Vec::new();
+                            for (seg_idx, seg) in segments.into_iter().enumerate() {
                                 let line_name = if seg_idx == 0 {
                                     legend_name.clone()
                                 } else {
                                     String::new()
                                 };
-                                let line = Line::new(line_name, PlotPoints::new(seg.clone()))
+                                let line_points = match shown {
+                                    Some(Shown { scale, kept }) => {
+                                        let sorted = seg.windows(2).all(|w| w[0][0] <= w[1][0]);
+                                        let seen = crate::decimate::cull(&seg, &kept);
+                                        crate::decimate::sparse_markers(
+                                            &seen,
+                                            sorted,
+                                            scale,
+                                            marker_spacing,
+                                            view.offset,
+                                            &kept,
+                                            &mut markers,
+                                        );
+                                        crate::decimate::decimate_line(
+                                            &seen,
+                                            sorted,
+                                            scale,
+                                            pixels_per_point,
+                                        )
+                                    }
+                                    // No usable view yet (first layout):
+                                    // as stored
+                                    None => {
+                                        markers.extend_from_slice(&seg);
+                                        seg
+                                    }
+                                };
+                                let line = Line::new(line_name, PlotPoints::new(line_points))
                                     .color(line_color)
                                     .width(self.line_width);
                                 plot_ui.line(line);
-
-                                let points =
-                                    Points::new(String::new(), PlotPoints::new(seg.clone()))
-                                        .color(marker_color)
-                                        .radius(self.marker_radius)
-                                        .shape(marker_shape);
+                            }
+                            if !markers.is_empty() && self.marker_radius > 0.0 {
+                                let points = Points::new(String::new(), PlotPoints::new(markers))
+                                    .color(marker_color)
+                                    .radius(self.marker_radius)
+                                    .shape(marker_shape);
                                 plot_ui.points(points);
                             }
                         }
                     }
                 });
+
+                // The series were reduced for the view of the frame before.
+                // If this frame's zoom, pan or fit left that view, draw
+                // again for the one the plot has now.
+                if let Some((scale, view)) = shown_by(&response.transform) {
+                    let still_right = shown
+                        .is_some_and(|s| s.scale.close_to(scale) && s.kept.contains_view(&view));
+                    if !still_right {
+                        ui.ctx().request_repaint();
+                    }
+                }
 
                 shows.push(response);
             }
@@ -1329,6 +1404,57 @@ mod tests {
         let mut ext = None;
         drawn_extent(p, 0.0, log, axis, band, &mut ext);
         ext
+    }
+
+    /// The series are reduced for the view `PlotUi::transform` reports while
+    /// the plot is built, and drawn again when the finished plot's view
+    /// differs. On a plot nobody touches the two must agree, or the app
+    /// would repaint without end.
+    #[test]
+    fn an_untouched_plot_is_built_with_the_view_it_ends_up_with() {
+        use super::{shown_by, Shown, CULL_MARGIN};
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        let mut agreed = Vec::new();
+        for frame in 0..6 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                for stack in 0..2 {
+                    let mut before = None;
+                    let response = egui_plot::Plot::new(("plot", stack))
+                        .height(300.0)
+                        .y_axis_label("V")
+                        .y_axis_min_width(52.0)
+                        .link_axis(egui::Id::unique("x"), egui::Vec2b::new(true, false))
+                        .y_grid_spacer(crate::log_grid::marks)
+                        .show(ui, |plot_ui| {
+                            before = shown_by(plot_ui.transform());
+                            plot_ui.set_auto_bounds(egui::Vec2b::FALSE);
+                            // Bounds are set on the first frames only, as
+                            // with Auto turned off afterwards
+                            if frame < 2 {
+                                plot_ui.set_plot_bounds_x(0.0..=120.5);
+                                plot_ui.set_plot_bounds_y(-3.0..=2.0 + f64::from(stack));
+                            }
+                            let line: Vec<[f64; 2]> = (0..50).map(|i| [f64::from(i), 0.0]).collect();
+                            plot_ui.line(egui_plot::Line::new("l", egui_plot::PlotPoints::new(line)));
+                        });
+                    let (scale, view) = shown_by(&response.transform).expect("a usable view");
+                    let same = before.is_some_and(|(s, v)| {
+                        let shown = Shown { scale: s, kept: v.expanded(CULL_MARGIN) };
+                        shown.scale.close_to(scale) && shown.kept.contains_view(&view)
+                    });
+                    if frame >= 3 {
+                        agreed.push(same);
+                    }
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(agreed, [true; 6]);
     }
 
     #[test]

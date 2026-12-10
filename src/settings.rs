@@ -12,8 +12,9 @@
 //! `ui()` while the main window is minimized, and a pass that does not show
 //! the viewport closes it, which would leave the main window disabled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -39,9 +40,15 @@ const LIST_WIDTH: f32 = 160.0;
 const LIST_HEIGHT: f32 = 300.0;
 const PATH_WIDTH: f32 = 380.0;
 const SHEET_HEIGHT: f32 = 130.0;
-/// A header read that has not answered after this long (e.g. a network path
-/// that hangs) no longer holds back the next one
-const HEADER_READ_PATIENCE: f64 = 2.0;
+/// Seconds the fields a header row depends on (the path above all) must
+/// stay unchanged before the file is opened: a path being typed is not
+/// looked up letter by letter (`\\s`, `\\se`, ... would each be searched for
+/// on the network)
+const HEADER_DEBOUNCE: f64 = 0.5;
+/// Header reads that may be running at once. One whose file never answers
+/// (a network path that hangs) keeps its thread until Windows gives up; the
+/// reads after it go on in threads of their own, up to this many.
+const MAX_HEADER_READS: usize = 4;
 /// Seconds after which a header row shown is read again
 const HEADER_REFRESH: f64 = 2.0;
 
@@ -630,19 +637,53 @@ struct Header {
 }
 
 /// Files tab state: selection, header rows read so far, an open file dialog.
+///
+/// Header rows are read on threads of their own, never on the UI thread: a
+/// file on a network path can take seconds to open, or never answer. A read
+/// belongs to the `HeaderKey` it was started for. When no file group asks
+/// for that key any more (the path was edited meanwhile), its entry is
+/// dropped and with it the read: the thread's answer goes nowhere, and the
+/// key now wanted is read from scratch.
 #[derive(Default)]
 struct Files {
     selected: usize,
+    /// One entry per header row a file group asks for now (see `poll`)
     headers: HashMap<HeaderKey, Header>,
-    /// When the header read in flight started (one read at a time)
-    reading_since: Option<f64>,
+    /// The file group and key `header` was last asked for: another key for
+    /// the same group means its fields are being edited
+    shown: Option<(usize, HeaderKey)>,
+    /// When such an edit was last seen
+    edited_at: Option<f64>,
+    /// Header read threads that have not ended, dropped reads included
+    live_reads: Arc<AtomicUsize>,
     /// File dialog for group `.0`
     browse: Option<(usize, mpsc::Receiver<Option<String>>)>,
 }
 
+/// Counts one running header read thread, from before it is spawned until
+/// it ends (or could not be spawned).
+struct LiveRead(Arc<AtomicUsize>);
+
+impl LiveRead {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for LiveRead {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Files {
-    /// Collect finished header reads and a finished file dialog.
+    /// Drop the header rows no file group asks for any more (with their
+    /// reads in flight), collect finished reads and a finished file dialog.
     fn poll(&mut self, groups: &mut [GroupDraft], now: f64) {
+        let wanted: HashSet<HeaderKey> =
+            groups.iter().filter_map(|g| g.header_request().map(|(key, _)| key)).collect();
+        self.headers.retain(|key, _| wanted.contains(key));
         for header in self.headers.values_mut() {
             let Some(rx) = &header.reading else { continue };
             let result = match rx.try_recv() {
@@ -653,9 +694,6 @@ impl Files {
             header.result = Some(result);
             header.read_at = now;
             header.reading = None;
-        }
-        if !self.reading() {
-            self.reading_since = None;
         }
         if let Some((gi, rx)) = &self.browse {
             match rx.try_recv() {
@@ -675,27 +713,50 @@ impl Files {
         self.headers.values().any(|h| h.reading.is_some())
     }
 
-    /// The header row for `key`, read in the background when not read yet
-    /// or older than `HEADER_REFRESH` (one read at a time, unless the one in
-    /// flight hangs).
-    fn header(&mut self, key: HeaderKey, cfg: GroupConfig, ctx: &egui::Context, now: f64) -> &Header {
-        let may_start = self.reading_since.is_none_or(|t| now - t > HEADER_READ_PATIENCE);
+    /// The header row of file group `gi`, which is `key`: read on a thread
+    /// of its own when not read yet or older than `HEADER_REFRESH`, once
+    /// the group's fields have stayed unchanged for `HEADER_DEBOUNCE`.
+    fn header(
+        &mut self,
+        gi: usize,
+        key: HeaderKey,
+        cfg: GroupConfig,
+        ctx: &egui::Context,
+        now: f64,
+    ) -> &Header {
+        if self.shown.as_ref().is_some_and(|(g, k)| *g == gi && *k != key) {
+            self.edited_at = Some(now);
+        }
+        self.shown = Some((gi, key.clone()));
+        let settle = self.edited_at.map_or(0.0, |t| HEADER_DEBOUNCE - (now - t));
+        let free = self.live_reads.load(Ordering::SeqCst) < MAX_HEADER_READS;
         let header = self.headers.entry(key).or_default();
         let due = header.result.is_none() || now - header.read_at >= HEADER_REFRESH;
-        if header.reading.is_none() && due && may_start {
-            let (tx, rx) = mpsc::channel();
-            let ctx = ctx.clone();
-            let spawned = std::thread::Builder::new().name("header-read".into()).spawn(move || {
-                let names = crate::csv_watcher::read_header(&cfg).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::NotFound => "file not found".to_string(),
-                    _ => e.to_string(),
+        if header.reading.is_none() && due {
+            if settle > 0.0 {
+                // Still being edited: look again when the pause is over
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(settle));
+            } else if free {
+                let (tx, rx) = mpsc::channel();
+                let ctx = ctx.clone();
+                let live = LiveRead::new(&self.live_reads);
+                let spawned = std::thread::Builder::new().name("header-read".into()).spawn(move || {
+                    let _live = live;
+                    let names = crate::csv_watcher::read_header(&cfg).map_err(|e| match e.kind() {
+                        std::io::ErrorKind::NotFound => "file not found".to_string(),
+                        _ => e.to_string(),
+                    });
+                    // Nobody listens when the read was dropped meanwhile
+                    if tx.send(names).is_ok() {
+                        ctx.request_repaint_of(viewport_id());
+                    }
                 });
-                let _ = tx.send(names);
-                ctx.request_repaint_of(viewport_id());
-            });
-            if spawned.is_ok() {
-                header.reading = Some(rx);
-                self.reading_since = Some(now);
+                if spawned.is_ok() {
+                    header.reading = Some(rx);
+                }
+            } else {
+                // Every read thread is held by a file that does not answer
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
         }
         header
@@ -1173,7 +1234,7 @@ fn group_form(
         Some((hkey, cfg)) => {
             let refresh = std::time::Duration::from_secs_f64(HEADER_REFRESH);
             ui.ctx().request_repaint_after(refresh);
-            match &files.header(hkey, cfg, ui.ctx(), now).result {
+            match &files.header(gi, hkey, cfg, ui.ctx(), now).result {
                 None => (Vec::new(), "Reading the header row\u{2026}".to_string()),
                 Some(Ok(names)) if names.is_empty() => {
                     (Vec::new(), "The header row is empty or not written yet".to_string())
@@ -1905,6 +1966,60 @@ mod tests {
         let (overflow, named_below) = files_tab_layout(&mut named);
         assert!(overflow.x <= 0.0 && overflow.y <= 0.0, "time scale: cut off by {overflow:?}");
         assert_eq!(custom_below, named_below, "the factor row is reserved");
+    }
+
+    /// A path being typed is not opened letter by letter, and a read whose
+    /// path was edited meanwhile is dropped instead of waited for.
+    #[test]
+    fn header_reads_wait_for_a_pause_and_drop_what_is_no_longer_wanted() {
+        let dir = std::env::temp_dir().join(format!("tailf_settings_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("header.csv");
+        std::fs::write(&file, "a,b\n1,2\n").unwrap();
+
+        let (cli, groups) = parse("x.csv --y-cols=2 --header-row=1");
+        let mut drafts = Draft::new(&cli, &groups).groups;
+        drafts[0].path = file.display().to_string();
+        let ctx = egui::Context::default();
+        let mut files = Files::default();
+        let ask = |files: &mut Files, drafts: &mut [GroupDraft], now: f64| -> HeaderKey {
+            files.poll(drafts, now);
+            let (key, cfg) = drafts[0].header_request().unwrap();
+            files.header(0, key.clone(), cfg, &ctx, now);
+            key
+        };
+
+        // Shown for the first time: read at once, on its own thread
+        let key = ask(&mut files, &mut drafts, 0.0);
+        assert!(files.headers[&key].reading.is_some());
+        for _ in 0..1000 {
+            if files.headers[&key].result.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            files.poll(&mut drafts, 0.1);
+        }
+        assert_eq!(files.headers[&key].result, Some(Ok(vec!["a".to_string(), "b".to_string()])));
+        assert_eq!(files.live_reads.load(Ordering::SeqCst), 0);
+
+        // The path is edited: its old header is dropped, and the new path is
+        // not opened until the typing has paused
+        drafts[0].path.push('x');
+        let typed = ask(&mut files, &mut drafts, 1.0);
+        assert!(!files.headers.contains_key(&key));
+        assert!(files.headers[&typed].reading.is_none());
+        ask(&mut files, &mut drafts, 1.0 + HEADER_DEBOUNCE - 0.1);
+        assert!(files.headers[&typed].reading.is_none());
+        ask(&mut files, &mut drafts, 1.0 + HEADER_DEBOUNCE);
+        assert!(files.headers[&typed].reading.is_some());
+
+        // Edited again while that read is running: the read is dropped
+        drafts[0].path.push('y');
+        files.poll(&mut drafts, 2.0);
+        assert!(!files.headers.contains_key(&typed));
+        assert!(!files.reading());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

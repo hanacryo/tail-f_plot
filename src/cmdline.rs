@@ -329,6 +329,77 @@ pub fn for_batch_file(line: &str) -> String {
     line.replace('%', "%%")
 }
 
+/// Where a copied command line is going to be used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // "PowerShell" is the product's name
+pub enum Shell {
+    /// Typed or pasted at the cmd prompt
+    #[default]
+    Cmd,
+    /// A line of a `.cmd` / `.bat` file
+    Batch,
+    /// The PowerShell prompt or a `.ps1` file
+    PowerShell,
+}
+
+/// `program` and `args` as one line for `shell`. Err = this shell cannot
+/// take these arguments.
+pub fn shell_line(shell: Shell, program: &str, args: &[String]) -> Result<String, String> {
+    match shell {
+        Shell::PowerShell => Ok(powershell_line(program, args)),
+        Shell::Cmd | Shell::Batch => {
+            // cmd ends a command at a line break, quoted or not: what follows
+            // would run as a command of its own
+            if args.iter().any(|a| a.contains(['\r', '\n'])) {
+                return Err("A value has a line break, which a cmd line cannot hold. \
+                            Use PowerShell."
+                    .into());
+            }
+            let line = command_line(program, args);
+            Ok(if shell == Shell::Batch { for_batch_file(&line) } else { line })
+        }
+    }
+}
+
+/// Characters PowerShell reads as a single quote: the ASCII one and the
+/// typographic ones (U+2018, U+2019, U+201A, U+201B).
+const PS_SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'];
+
+/// One argument as a PowerShell single-quoted string: nothing in it expands
+/// (`$name`, `$(...)`, backticks stay text); a quote is written twice.
+pub fn powershell_quote(arg: &str) -> String {
+    let mut out = String::from('\'');
+    for c in arg.chars() {
+        if PS_SINGLE_QUOTES.contains(&c) {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
+}
+
+/// `program` and `args` as one PowerShell line: the call operator, then
+/// every part single-quoted (an unquoted `,` `;` `@` `$` `(` would be syntax).
+pub fn powershell_line(program: &str, args: &[String]) -> String {
+    let mut line = format!("& {}", powershell_quote(program));
+    for arg in args {
+        line.push(' ');
+        line.push_str(&powershell_quote(arg));
+    }
+    line
+}
+
+/// Whether Windows PowerShell 5.1 would hand `args` to the program changed:
+/// it rebuilds the command line without escaping, so an argument loses a
+/// `"`, and one with a space that ends in `\` swallows the argument after it
+/// (PowerShell 7.3 and later escape both).
+pub fn powershell_5_changes(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a.is_empty() || a.contains('"') || (a.ends_with('\\') && a.contains([' ', '\t']))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,6 +616,35 @@ mod tests {
         assert!(to_argv(&c, &groups).is_err());
 
         assert!(to_argv(&cli, &[]).is_err());
+    }
+
+    #[test]
+    fn powershell_lines_quote_every_part_literally() {
+        let args = strs(&["a b.csv", "--y-cols=2,3", "--y-names=$HOME,`x`,it's", "--x-unit=\u{2019}"]);
+        assert_eq!(
+            shell_line(Shell::PowerShell, r"C:\Program Files\tail-f_plot.exe", &args).unwrap(),
+            "& 'C:\\Program Files\\tail-f_plot.exe' 'a b.csv' '--y-cols=2,3' \
+             '--y-names=$HOME,`x`,it''s' '--x-unit=\u{2019}\u{2019}'"
+        );
+        assert!(!powershell_5_changes(&args));
+        assert!(powershell_5_changes(&strs(&["--y-unit=\""])));
+        assert!(powershell_5_changes(&strs(&[r"--y-names=a b\"])));
+        assert!(!powershell_5_changes(&strs(&[r"--y-names=ab\"])));
+    }
+
+    #[test]
+    fn cmd_lines_refuse_line_breaks_and_batch_doubles_percent() {
+        let args = strs(&["a.csv", "--y-unit=%"]);
+        assert_eq!(shell_line(Shell::Cmd, "x.exe", &args).unwrap(), "\"x.exe\" a.csv --y-unit=%");
+        assert_eq!(shell_line(Shell::Batch, "x.exe", &args).unwrap(), "\"x.exe\" a.csv --y-unit=%%");
+        let broken = strs(&["a.csv", "--y-names=a\ncalc"]);
+        assert!(shell_line(Shell::Cmd, "x.exe", &broken).is_err());
+        assert!(shell_line(Shell::Batch, "x.exe", &broken).is_err());
+        // PowerShell holds a line break inside quotes
+        assert_eq!(
+            shell_line(Shell::PowerShell, "x.exe", &broken).unwrap(),
+            "& 'x.exe' 'a.csv' '--y-names=a\ncalc'"
+        );
     }
 
     #[test]

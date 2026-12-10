@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -64,6 +64,37 @@ struct OneShot {
     settings_saved: bool,
     /// A capture could not be written
     failed: bool,
+    /// Where each window's screenshot callback leaves its image
+    capture: CaptureSlot,
+    settings_capture: CaptureSlot,
+}
+
+/// Where a screenshot callback leaves its image. The callback runs once the
+/// renderer has read the pixels back, outside any UI pass; the next pass of
+/// the main window takes the image and writes it.
+#[derive(Clone, Default)]
+struct CaptureSlot(Arc<Mutex<Option<Arc<egui::ColorImage>>>>);
+
+impl CaptureSlot {
+    /// A callback that stores the screenshot here and wakes the main window.
+    /// Each request has its own callback, so the two windows' captures cannot
+    /// be mixed up.
+    fn callback(&self, ctx: &egui::Context) -> egui::ScreenshotCallback {
+        let (slot, ctx) = (self.clone(), ctx.clone());
+        egui::ScreenshotCallback::new(move |image| {
+            *slot.lock() = Some(image);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        })
+    }
+
+    fn take(&self) -> Option<Arc<egui::ColorImage>> {
+        self.lock().take()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<egui::ColorImage>>> {
+        // Nothing can panic while holding it; never poison the exit path
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl OneShot {
@@ -89,9 +120,9 @@ fn write_capture(path: &Path, image: &egui::ColorImage) -> bool {
 
 /// Write a screenshot as an opaque RGBA PNG.
 fn save_png(path: &Path, image: &egui::ColorImage) -> Result<(), String> {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let mut rgba = Vec::with_capacity(w * h * 4);
-    for c in &image.pixels {
+    for c in image.pixels() {
         rgba.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
     }
     image::save_buffer(path, &rgba, w as u32, h as u32, image::ColorType::Rgba8)
@@ -516,6 +547,8 @@ impl PlotApp {
                 saved: false,
                 settings_saved: false,
                 failed: false,
+                capture: CaptureSlot::default(),
+                settings_capture: CaptureSlot::default(),
             }),
             settings: SettingsWindow::new(Arc::new(crate::load_icon())),
             oneshot_settings_tab: cli.oneshot_settings.clone(),
@@ -671,7 +704,7 @@ impl eframe::App for PlotApp {
                 .request_repaint_after(Duration::from_millis(self.repaint_interval_ms));
         }
 
-        egui::Panel::top("toolbar").show_inside(ui, |ui| {
+        egui::Panel::top("toolbar").show(ui, |ui| {
             self.toolbar.ui(ui);
         });
         let oneshot_tab = self.oneshot_settings_tab.take();
@@ -686,7 +719,7 @@ impl eframe::App for PlotApp {
         }
 
         let mut all_resolved = false;
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let mode = self.toolbar.mode;
             let is_log_scale = self.toolbar.log_scale;
             let allow_drag = mode == PlotMode::None;
@@ -784,7 +817,7 @@ impl eframe::App for PlotApp {
                     .height(plot_h)
                     .y_axis_label(axis_label)
                     .y_axis_min_width(self.y_axis_width)
-                    .link_axis(X_LINK_GROUP, Vec2b::new(true, false))
+                    .link_axis(egui::Id::unique(X_LINK_GROUP), Vec2b::new(true, false))
                     .show_axes(Vec2b::new(is_bottom, true))
                     .allow_drag(allow_drag)
                     .allow_scroll(false)
@@ -983,7 +1016,7 @@ impl eframe::App for PlotApp {
 
             // Detect user scroll-zoom: raw_input_hook injects ctrl into MouseWheel
             // events, so the wheel delta is consumed as zoom. Check for the raw
-            // MouseWheel event directly (egui 0.34 removed InputState::raw_scroll_delta).
+            // MouseWheel event directly (InputState has no raw scroll delta).
             let wheel_scrolled = ui
                 .ctx()
                 .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })));
@@ -1216,9 +1249,10 @@ impl PlotApp {
         if ready || os.started.elapsed() >= ONESHOT_TIMEOUT {
             os.timed_out = !ready;
             os.requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            let cmd = egui::ViewportCommand::Screenshot(os.capture.callback(ctx));
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, cmd);
             if os.settings_path.is_some() {
-                self.settings.request_screenshot(ctx);
+                self.settings.request_screenshot(ctx, os.settings_capture.callback(ctx));
             }
             ctx.request_repaint();
         } else {
@@ -1233,19 +1267,16 @@ impl PlotApp {
         if os.finished() || !os.requested {
             return;
         }
-        // eframe hands every pending capture to whichever window runs next:
-        // collect both windows' and sort them out by viewport id.
-        let mut captures = ctx.input(|i| crate::settings::screenshot_events(&i.raw.events));
-        captures.extend(self.settings.take_captures());
-        for (viewport, image) in captures {
-            if viewport == egui::ViewportId::ROOT && !os.saved {
+        if !os.saved {
+            if let Some(image) = os.capture.take() {
                 os.saved = true;
                 os.failed |= !write_capture(&os.path, &image);
-            } else if viewport == crate::settings::viewport_id() && !os.settings_saved {
-                if let Some(path) = &os.settings_path {
-                    os.settings_saved = true;
-                    os.failed |= !write_capture(path, &image);
-                }
+            }
+        }
+        if !os.settings_saved {
+            if let (Some(path), Some(image)) = (&os.settings_path, os.settings_capture.take()) {
+                os.settings_saved = true;
+                os.failed |= !write_capture(path, &image);
             }
         }
         if !os.finished() {

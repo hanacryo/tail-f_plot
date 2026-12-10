@@ -86,11 +86,29 @@ Maybe-Bump
 Write-Host "=== $AppName v$FullVersion ($BuildProfile) ==="
 
 # ── Signing helpers ──────────────────────────────────────────
+# The certificate mssign.bat signs with (its `/sha1` thumbprint): the one
+# place it is written, so the check below cannot drift from the signing.
+function Get-SigningThumbprint {
+    $m = Select-String -Path $SignScript -Pattern '/sha1\s+([0-9A-Fa-f]{40})\b' | Select-Object -First 1
+    if (-not $m) { throw "ERROR: no /sha1 thumbprint found in $SignScript" }
+    return $m.Matches[0].Groups[1].Value.ToUpperInvariant()
+}
+
 function Test-CodeSigned([string]$Path) {
     $sig = Get-AuthenticodeSignature $Path
     # Accept Valid (trusted CA) and UnknownError (self-signed).
     # Reject NotSigned and HashMismatch.
-    return ($sig.Status -ne 'NotSigned' -and $sig.Status -ne 'HashMismatch')
+    if ($sig.Status -eq 'NotSigned' -or $sig.Status -eq 'HashMismatch') { return $false }
+    # Signed is not enough: it must be signed with our certificate. A file
+    # swapped for one carrying any other signature is rejected here.
+    $signer = $sig.SignerCertificate
+    if (-not $signer) { return $false }
+    $expected = Get-SigningThumbprint
+    if ($signer.Thumbprint.ToUpperInvariant() -ne $expected) {
+        Write-Host "  $Path is signed by $($signer.Thumbprint) ($($signer.Subject)), expected $expected"
+        return $false
+    }
+    return $true
 }
 
 function Invoke-Sign([string]$Path) {
@@ -99,11 +117,13 @@ function Invoke-Sign([string]$Path) {
     if ($LASTEXITCODE -ne 0) {
         throw "FATAL: signtool failed for $Path"
     }
+    # Read the signature back: what was just signed carries our certificate
+    Assert-Signed $Path
 }
 
 function Assert-Signed([string]$Path) {
     if (-not (Test-CodeSigned $Path)) {
-        throw "ERROR: $Path is NOT signed — distribution blocked."
+        throw "ERROR: $Path is NOT signed with the HANA certificate — distribution blocked."
     }
 }
 

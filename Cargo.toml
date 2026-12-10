@@ -7,10 +7,10 @@ description = "Real-time CSV/TSV plotting tool (tail -f with a graph)"
 
 [dependencies]
 # eframe 0.34+ uses the wgpu renderer by default.
-eframe = "0.34"
-egui_plot = "0.35"
+eframe = "0.38"
+egui_plot = "0.39"
 clap = { version = "4", features = ["derive"] }
-notify = "7"
+notify = "9"
 memmap2 = "0.9"
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
@@ -25,6 +25,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
 ] }
 
 [profile.release]

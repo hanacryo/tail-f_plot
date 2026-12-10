@@ -55,7 +55,7 @@ pub fn render_legend(
         ),
     };
 
-    egui::Area::new(egui::Id::new(("plot_legend", id_salt)))
+    egui::Area::new(egui::Id::unique(("plot_legend", id_salt)))
         .fixed_pos(legend_anchor)
         .pivot(legend_pivot)
         .order(egui::Order::Foreground)

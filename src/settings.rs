@@ -136,9 +136,13 @@ mod help {
     pub const ADD_COLUMN: &str = "Add a Y column (the next column number, same stack)";
     pub const REMOVE_COLUMN: &str = "Remove this Y column";
 
-    pub const COPY: &str = "Copy the command line to the clipboard, for the cmd prompt";
-    pub const COPY_BATCH: &str =
-        "Copy the command line with every % doubled, for a .cmd (batch) file";
+    pub const COPY: &str = "Copy the command line shown above to the clipboard";
+    pub const SHELL_CMD: &str = "For typing or pasting at the cmd prompt. A value like %NAME% \
+        is still replaced by cmd when a variable of that name exists.";
+    pub const SHELL_BATCH: &str =
+        "For a line of a .cmd or .bat file: every % is doubled, as a batch file needs.";
+    pub const SHELL_POWERSHELL: &str = "For the PowerShell prompt or a .ps1 file: every part \
+        is in single quotes, so $ and ` stay text.";
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -580,9 +584,10 @@ fn problem<'a>(problems: &'a [Problem], key: &str) -> Option<&'a str> {
     problems.iter().find(|(k, _)| k == key).map(|(_, m)| m.as_str())
 }
 
-/// The command line that starts these settings: the running executable,
-/// file paths made absolute so it works from any directory.
-fn command_line_for(cli: &Cli, groups: &[GroupConfig]) -> Result<String, String> {
+/// The command that starts these settings, as (program, arguments): the
+/// running executable, file paths made absolute so it works from any
+/// directory.
+fn command_for(cli: &Cli, groups: &[GroupConfig]) -> Result<(String, Vec<String>), String> {
     let groups: Vec<GroupConfig> = groups
         .iter()
         .map(|g| {
@@ -597,7 +602,7 @@ fn command_line_for(cli: &Cli, groups: &[GroupConfig]) -> Result<String, String>
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "tail-f_plot.exe".into());
-    Ok(cmdline::command_line(&exe, &argv))
+    Ok((exe, argv))
 }
 
 /// What a header row read depends on.
@@ -701,6 +706,8 @@ impl Files {
 /// settings window repaints.
 struct Shared {
     tab: Tab,
+    /// Command line tab: the shell the line is written for
+    shell: cmdline::Shell,
     draft: Draft,
     files: Files,
     /// What a draft starts from for the fields the window does not edit
@@ -718,19 +725,16 @@ struct Shared {
     /// The settings window (owner of the file dialog), once identified
     hwnd: Option<isize>,
     toast_until: Option<f64>,
-    /// `--oneshot-settings`: count frames and hand over captures
+    /// `--oneshot-settings`: keep painting until `ONESHOT_FRAMES` passes ran
     oneshot: bool,
     frames: u32,
-    /// Screenshots delivered to this window's input. eframe hands every
-    /// pending capture to whichever window runs next, so these can be the
-    /// main window's too: sorted out by viewport id.
-    captures: Vec<(ViewportId, Arc<egui::ColorImage>)>,
 }
 
 impl Shared {
     fn new(cli: Cli, groups: Vec<GroupConfig>, tab: Tab, oneshot: bool) -> Self {
         Self {
             tab,
+            shell: cmdline::Shell::default(),
             draft: Draft::new(&cli, &groups),
             applied: Draft::new(&cli, &groups),
             files: Files::default(),
@@ -742,7 +746,6 @@ impl Shared {
             toast_until: None,
             oneshot,
             frames: 0,
-            captures: Vec::new(),
         }
     }
 }
@@ -754,19 +757,6 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 pub fn viewport_id() -> ViewportId {
     ViewportId::from_hash_of("settings")
-}
-
-/// Screenshots among a window's input events, with the window they show.
-pub fn screenshot_events(events: &[egui::Event]) -> Vec<(ViewportId, Arc<egui::ColorImage>)> {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            egui::Event::Screenshot { viewport_id, image, .. } => {
-                Some((*viewport_id, Arc::clone(image)))
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 pub struct SettingsWindow {
@@ -874,21 +864,13 @@ impl SettingsWindow {
     }
 
     /// Capture the window at its next paint, which is requested too (an idle
-    /// deferred window does not paint when the main window does).
-    pub fn request_screenshot(&self, ctx: &egui::Context) {
+    /// deferred window does not paint when the main window does). `callback`
+    /// receives the image.
+    pub fn request_screenshot(&self, ctx: &egui::Context, callback: egui::ScreenshotCallback) {
         if self.open.is_some() {
-            let cmd = ViewportCommand::Screenshot(egui::UserData::default());
-            ctx.send_viewport_cmd_to(viewport_id(), cmd);
+            ctx.send_viewport_cmd_to(viewport_id(), ViewportCommand::Screenshot(callback));
             ctx.request_repaint_of(viewport_id());
         }
-    }
-
-    /// Screenshots this window received (of any window, see `Shared`).
-    pub fn take_captures(&self) -> Vec<(ViewportId, Arc<egui::ColorImage>)> {
-        self.open
-            .as_ref()
-            .map(|o| std::mem::take(&mut lock(&o.shared).captures))
-            .unwrap_or_default()
     }
 }
 
@@ -904,15 +886,8 @@ fn settings_ui(ui: &mut egui::Ui, _class: ViewportClass, shared: &Mutex<Shared>)
     });
 
     s.frames = s.frames.saturating_add(1);
-    if s.oneshot {
-        let captures = ui.input(|i| screenshot_events(&i.raw.events));
-        if !captures.is_empty() {
-            s.captures.extend(captures);
-            ui.ctx().request_repaint_of(ViewportId::ROOT);
-        }
-        if s.frames < ONESHOT_FRAMES {
-            ui.ctx().request_repaint();
-        }
+    if s.oneshot && s.frames < ONESHOT_FRAMES {
+        ui.ctx().request_repaint();
     }
     s.files.poll(&mut s.draft.groups, now);
 
@@ -927,7 +902,7 @@ fn settings_ui(ui: &mut egui::Ui, _class: ViewportClass, shared: &Mutex<Shared>)
     // size, so content that fills it would grow it on every repaint.
     let mut apply = false;
     let mut ok = false;
-    egui::Panel::bottom("settings_buttons").resizable(false).show_inside(ui, |ui| {
+    egui::Panel::bottom("settings_buttons").resizable(false).show(ui, |ui| {
         ui.add_space(4.0);
         // One row: a bare right-to-left layout would take the whole panel
         ui.horizontal(|ui| {
@@ -945,7 +920,7 @@ fn settings_ui(ui: &mut egui::Ui, _class: ViewportClass, shared: &Mutex<Shared>)
     });
     let no_problems = Vec::new();
     let problems = built.as_ref().err().unwrap_or(&no_problems);
-    egui::Panel::top("settings_tabs").resizable(false).show_inside(ui, |ui| {
+    egui::Panel::top("settings_tabs").resizable(false).show(ui, |ui| {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             for tab in Tab::ALL {
@@ -959,14 +934,14 @@ fn settings_ui(ui: &mut egui::Ui, _class: ViewportClass, shared: &Mutex<Shared>)
         });
         ui.add_space(2.0);
     });
-    egui::CentralPanel::default().show_inside(ui, |ui| {
+    egui::CentralPanel::default().show(ui, |ui| {
         ui.add_space(6.0);
         match s.tab {
             Tab::Display => display_tab(ui, &mut s.draft, problems),
             Tab::Files => files_tab(ui, &mut s.draft.groups, &mut s.files, problems, s.hwnd, now),
             Tab::Window => window_tab(ui, &mut s.draft, problems, &s.monitors),
             Tab::CommandLine => {
-                if command_line_tab(ui, &built) {
+                if command_line_tab(ui, &built, &mut s.shell) {
                     s.toast_until = Some(now + TOAST_SECONDS);
                 }
             }
@@ -1262,11 +1237,21 @@ fn group_form(
                     })
                     .response
                     .on_hover_text(help::X_SCALE);
-                if g.x_scale.is_none() {
-                    let h = help::X_FACTOR;
-                    text_field(ui, &mut g.x_proportion, 70.0, p("x_proportion"), "factor", h);
-                }
             });
+            ui.end_row();
+
+            // The custom factor goes under the X scale list, in a row that is
+            // always there: beside the list it reached past the window, and a
+            // row that comes and goes would shift everything below it.
+            for _ in 0..3 {
+                ui.label("");
+            }
+            if g.x_scale.is_none() {
+                let h = help::X_FACTOR;
+                text_field(ui, &mut g.x_proportion, 110.0, p("x_proportion"), "factor", h);
+            } else {
+                ui.allocate_space(egui::vec2(110.0, ui.spacing().interact_size.y));
+            }
             ui.end_row();
 
             label(ui, "Delimiter", help::DELIMITER);
@@ -1359,7 +1344,7 @@ fn group_form(
 /// A 1-based column number with a picker of the header row's names.
 fn column_field(
     ui: &mut egui::Ui,
-    id: impl std::hash::Hash,
+    id: impl egui::AsIdSalt,
     text: &mut String,
     names: &[String],
     problem: Option<&str>,
@@ -1390,7 +1375,7 @@ fn column_field(
 /// A combo box over `(name, label)` choices.
 fn choice(
     ui: &mut egui::Ui,
-    id: impl std::hash::Hash,
+    id: impl egui::AsIdSalt,
     value: &mut &'static str,
     choices: &[(&'static str, &'static str)],
     help: &str,
@@ -1451,14 +1436,20 @@ fn window_tab(ui: &mut egui::Ui, d: &mut Draft, problems: &[Problem], monitors: 
     );
 }
 
-/// The command line of the draft and a Copy button. Returns true when copied.
-fn command_line_tab(ui: &mut egui::Ui, built: &Result<Built, Vec<Problem>>) -> bool {
-    let line = match built {
-        Ok(b) => command_line_for(&b.cli, &b.groups),
+/// The command line of the draft, written for the chosen shell, and a Copy
+/// button. Returns true when copied.
+fn command_line_tab(
+    ui: &mut egui::Ui,
+    built: &Result<Built, Vec<Problem>>,
+    shell: &mut cmdline::Shell,
+) -> bool {
+    use cmdline::Shell;
+    let command = match built {
+        Ok(b) => command_for(&b.cli, &b.groups),
         Err(_) => Err("Fix the settings marked in red first.".into()),
     };
-    let line = match line {
-        Ok(line) => line,
+    let (exe, argv) = match command {
+        Ok(command) => command,
         Err(e) => {
             ui.colored_label(ui.visuals().error_fg_color, e);
             return false;
@@ -1466,6 +1457,21 @@ fn command_line_tab(ui: &mut egui::Ui, built: &Result<Built, Vec<Problem>>) -> b
     };
     ui.label("Starts tail-f_plot with these settings (file paths made absolute):");
     ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Written for");
+        ui.radio_value(shell, Shell::Cmd, "cmd prompt").on_hover_text(help::SHELL_CMD);
+        ui.radio_value(shell, Shell::Batch, ".cmd / .bat file").on_hover_text(help::SHELL_BATCH);
+        ui.radio_value(shell, Shell::PowerShell, "PowerShell / .ps1 file")
+            .on_hover_text(help::SHELL_POWERSHELL);
+    });
+    ui.add_space(4.0);
+    let line = match cmdline::shell_line(*shell, &exe, &argv) {
+        Ok(line) => line,
+        Err(e) => {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+            return false;
+        }
+    };
     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
         ui.add(
             egui::TextEdit::multiline(&mut line.as_str())
@@ -1475,24 +1481,23 @@ fn command_line_tab(ui: &mut egui::Ui, built: &Result<Built, Vec<Problem>>) -> b
     });
     ui.add_space(6.0);
     let mut copied = false;
-    ui.horizontal(|ui| {
-        if ui.button("Copy").on_hover_text(help::COPY).clicked() {
-            ui.ctx().copy_text(line.clone());
-            copied = true;
+    if ui.button("Copy").on_hover_text(help::COPY).clicked() {
+        ui.ctx().copy_text(line.clone());
+        copied = true;
+    }
+    // What the chosen shell still does to this line
+    match *shell {
+        // A .cmd file expands % even inside quotes and the cmd prompt keeps
+        // %% as is, so one line cannot serve both
+        Shell::Cmd if line.contains('%') => {
+            ui.weak("This line has %: cmd replaces %NAME% when such a variable exists, and \
+                     a .cmd / .bat file needs each % doubled (choose it above).");
         }
-        // A .cmd file expands % even inside quotes; the cmd prompt keeps %%
-        // as is, so one line cannot serve both
-        if line.contains('%') {
-            let button = ui.button("Copy for .cmd file").on_hover_text(help::COPY_BATCH);
-            if button.clicked() {
-                ui.ctx().copy_text(cmdline::for_batch_file(&line));
-                copied = true;
-            }
+        Shell::PowerShell if cmdline::powershell_5_changes(&argv) => {
+            ui.weak("A value has a \" or ends in \\: Windows PowerShell 5.1 passes it on \
+                     changed. PowerShell 7.3 or later and the cmd line keep it.");
         }
-    });
-    ui.weak("Copy: for the cmd prompt (in PowerShell, put & in front).");
-    if line.contains('%') {
-        ui.weak("This line has %: in a .cmd file each % must be doubled (Copy for .cmd file).");
+        _ => {}
     }
     copied
 }
@@ -1739,6 +1744,14 @@ mod tests {
         }
     }
 
+    /// One UI pass without a renderer. Its texture updates have nowhere to
+    /// go: egui panics on dropping them unhandled, so they are cleared.
+    fn run(ctx: &egui::Context, input: egui::RawInput, ui: impl FnMut(&mut egui::Ui)) -> egui::FullOutput {
+        let mut out = ctx.run_ui(input, ui);
+        out.textures_delta.clear();
+        out
+    }
+
     /// Where a text is drawn (its galley's top-left), searching nested shapes.
     fn text_pos(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Pos2> {
         fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
@@ -1769,7 +1782,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| settings_ui(ui, ViewportClass::Deferred, &shared))
+            run(&ctx, input, |ui| settings_ui(ui, ViewportClass::Deferred, &shared))
         };
         let key = |pressed| egui::Event::Key {
             key: egui::Key::Escape,
@@ -1817,8 +1830,13 @@ mod tests {
             for i in 0..20 {
                 let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                 input.events.push(egui::Event::PointerMoved(egui::pos2(100.0 + i as f32, 200.0)));
-                let _ = ctx.run_ui(input, |ui| settings_ui(ui, ViewportClass::Deferred, &shared));
-                let height = |id: &str| PanelState::load(&ctx, egui::Id::new(id)).unwrap().rect.height();
+                // A panel's id is its salt under the id of the Ui it is shown in
+                let mut root = egui::Id::NULL;
+                run(&ctx, input, |ui| {
+                    root = ui.scope_id();
+                    settings_ui(ui, ViewportClass::Deferred, &shared);
+                });
+                let height = |id: &str| PanelState::load(&ctx, root.with(id)).unwrap().outer_rect.height();
                 sizes.push((height("settings_tabs"), height("settings_buttons")));
             }
             // The first frames may still settle (sizing pass)
@@ -1827,6 +1845,66 @@ mod tests {
             let (tabs, buttons) = *sizes.last().unwrap();
             assert!(screen.height() - tabs - buttons > 400.0, "{tab:?} {sizes:?}");
         }
+    }
+
+    /// The Files tab laid out in a window of the real size: how far its
+    /// content reaches past the space the central panel offers (right,
+    /// bottom; positive = cut off by the window), and where the row under
+    /// the X scale rows (its "Delimiter" label) is drawn.
+    fn files_tab_layout(shared: &mut Shared) -> (egui::Vec2, egui::Pos2) {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, WINDOW_SIZE.into());
+        let mut overflow = egui::Vec2::ZERO;
+        let mut below = None;
+        // A few passes: grid columns settle from the previous pass
+        for i in 0..6 {
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(i as f64), ..Default::default() };
+            let out = run(&ctx, input, |ui| {
+                // The real window's tab row and button row, then the tab
+                egui::Panel::bottom("settings_buttons").show(ui, |ui| {
+                    ui.add_space(4.0);
+                    let _ = ui.button("OK");
+                    ui.add_space(4.0);
+                });
+                egui::Panel::top("settings_tabs").show(ui, |ui| {
+                    ui.add_space(2.0);
+                    let _ = ui.selectable_label(true, "Files");
+                    ui.add_space(2.0);
+                });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    // The panel grows with content that does not fit: what
+                    // it offers is its rect before anything is added
+                    let offered = ui.max_rect();
+                    ui.add_space(6.0);
+                    let s = &mut *shared;
+                    files_tab(ui, &mut s.draft.groups, &mut s.files, &[], None, i as f64);
+                    overflow = ui.min_rect().max - offered.max;
+                });
+            });
+            below = text_pos(&out.shapes, "Delimiter");
+        }
+        (overflow, below.expect("Delimiter label"))
+    }
+
+    /// The custom X factor field used to sit beside the X scale list and
+    /// reach past the fixed-size window. It has a row of its own under the
+    /// list, reserved also while unused, so choosing it moves nothing.
+    #[test]
+    fn files_tab_fits_the_window_with_or_without_a_custom_x_factor() {
+        // More Y columns than the sheet shows at once: the tallest state
+        let line = "a.csv --y-cols=2,3,4,5,6,7,8,9";
+        let (cli, groups) = parse(&format!("{line} --x-proportion=0.5"));
+        let mut custom = Shared::new(cli, groups, Tab::Files, false);
+        assert!(custom.draft.groups[0].x_scale.is_none());
+        let (overflow, custom_below) = files_tab_layout(&mut custom);
+        assert!(overflow.x <= 0.0 && overflow.y <= 0.0, "custom factor: cut off by {overflow:?}");
+
+        let (cli, groups) = parse(&format!("{line} --x-time-scale=m"));
+        let mut named = Shared::new(cli, groups, Tab::Files, false);
+        assert!(named.draft.groups[0].x_scale.is_some());
+        let (overflow, named_below) = files_tab_layout(&mut named);
+        assert!(overflow.x <= 0.0 && overflow.y <= 0.0, "time scale: cut off by {overflow:?}");
+        assert_eq!(custom_below, named_below, "the factor row is reserved");
     }
 
     #[test]

@@ -53,11 +53,27 @@ fn hide_own_console() -> bool {
 #[cfg(not(windows))]
 fn hide_own_console() -> bool { false }
 
+/// DLLs loaded by name at run time (d3d12.dll, vulkan-1.dll, dcomp.dll, ...)
+/// come from System32 only, never from the folder the executable is in or
+/// the working directory: the portable exe runs from folders like Downloads.
+/// A DLL loaded by its full path (a GPU driver) is not affected. The DLLs
+/// the executable imports are covered at link time (build.rs).
+#[cfg(windows)]
+fn restrict_dll_search() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
+#[cfg(not(windows))]
+fn restrict_dll_search() {}
+
 /// Memory-map a font file for the rest of the process. Many instances run at
 /// once and Malgun Gothic alone is ~13 MB: a mapping is backed by the shared
 /// OS page cache, and egui borrows `from_static` bytes without copying them
 /// (`from_owned` data is cloned again when the font is built).
-fn map_font(path: &str) -> Option<&'static [u8]> {
+fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
     let file = std::fs::File::open(path).ok()?;
     // SAFETY: system font files are not modified while the process runs;
     // the mapping is leaked so the slice stays valid for 'static.
@@ -69,22 +85,29 @@ fn map_font(path: &str) -> Option<&'static [u8]> {
 pub fn register_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    // Load OS fonts
-    let mut load = |key: &str, path: &str| -> bool {
-        if let Some(data) = map_font(path) {
+    // Load OS fonts from this system's Windows directory. Not a fixed
+    // drive C: where Windows is installed on another drive, a Windows\Fonts
+    // folder on C: is one any user of the machine may create and fill.
+    let font_dir = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| r"C:\Windows".into())
+        .join("Fonts");
+    let mut load = |key: &str, file: &str| -> bool {
+        if let Some(data) = map_font(&font_dir.join(file)) {
             fonts.font_data.insert(key.into(), egui::FontData::from_static(data).into());
             true
         } else {
             false
         }
     };
-    let has_segoe  = load("segoe_ui", "C:\\Windows\\Fonts\\segoeui.ttf");
-    let has_bold   = load("segoe_bold", "C:\\Windows\\Fonts\\segoeuib.ttf");
-    let has_mono   = load("consolas", "C:\\Windows\\Fonts\\consola.ttf");
-    let has_symbol = load("segoe_symbol", "C:\\Windows\\Fonts\\seguisym.ttf");
+    let has_segoe  = load("segoe_ui", "segoeui.ttf");
+    let has_bold   = load("segoe_bold", "segoeuib.ttf");
+    let has_mono   = load("consolas", "consola.ttf");
+    let has_symbol = load("segoe_symbol", "seguisym.ttf");
     // Hangul fallback (legend names, file paths); Segoe UI has no Hangul
-    let has_malgun = load("malgun", "C:\\Windows\\Fonts\\malgun.ttf");
-    let has_malgun_bold = load("malgun_bold", "C:\\Windows\\Fonts\\malgunbd.ttf");
+    let has_malgun = load("malgun", "malgun.ttf");
+    let has_malgun_bold = load("malgun_bold", "malgunbd.ttf");
 
     // Prepend OS font to Proportional
     // (Segoe UI → Segoe UI Symbol → Malgun Gothic → egui defaults)
@@ -128,7 +151,7 @@ pub fn render_about_modal(ctx: &egui::Context, show: &mut bool) {
     use egui::text::LayoutJob;
     use egui::{FontFamily, FontId, TextFormat};
 
-    let modal = egui::containers::Modal::new(egui::Id::new("about_modal")).show(ctx, |ui| {
+    let modal = egui::containers::Modal::new(egui::Id::unique("about_modal")).show(ctx, |ui| {
         ui.vertical_centered(|ui| {
             let mut job = LayoutJob::default();
             job.append(
@@ -177,7 +200,7 @@ struct HelpApp {
 
 impl eframe::App for HelpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::bottom("help_buttons").show_inside(ui, |ui| {
+        egui::Panel::bottom("help_buttons").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let btn_size = egui::vec2(80.0, 28.0);
@@ -191,7 +214,7 @@ impl eframe::App for HelpApp {
             ui.add_space(4.0);
         });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::both().show(ui, |ui| {
                 let mut text = self.help_text.clone();
                 ui.add(
@@ -703,6 +726,9 @@ fn get_monitor_work_area(index: u32) -> Option<(i32, i32, i32, i32, u32, f64)> {
 }
 
 fn main() -> eframe::Result {
+    // Before anything loads a DLL by name
+    restrict_dll_search();
+
     // If launched by double-click, hide the auto-allocated console window immediately
     // so it never visibly flashes.  CLI launches (cmd / PowerShell / Git Bash) are
     // unaffected — their console belongs to the shell.

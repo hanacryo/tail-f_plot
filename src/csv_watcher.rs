@@ -244,14 +244,14 @@ impl CsvWatcher {
         file.seek(SeekFrom::Start(0))?;
         let mut reader = BufReader::new(Read::by_ref(file).take(len));
         let mut offset = 0u64;
-        let mut buf = Vec::new();
         for _ in 0..skip_lines {
-            buf.clear();
-            let n = reader.read_until(b'\n', &mut buf)?;
-            if n == 0 || buf.last() != Some(&b'\n') {
-                return Ok(None);
+            // Header lines are only counted, never held: a file without
+            // newlines (a binary file, one endless line) would otherwise be
+            // read into memory whole, on every poll.
+            match skip_line(&mut reader)? {
+                Some(n) => offset += n,
+                None => return Ok(None),
             }
-            offset += n as u64;
         }
         drop(reader);
         if offset == 0 {
@@ -336,9 +336,13 @@ impl CsvWatcher {
         let mut reader = BufReader::new(Read::by_ref(file).take(hi - lo));
         let mut buf = Vec::new();
         while want_origin || want_anchor {
-            buf.clear();
-            if reader.read_until(b'\n', &mut buf)? == 0 {
+            // Like the backward scan: a line over LINE_CAP is skipped, not
+            // held whole
+            let Some(fits) = read_line_capped(&mut reader, &mut buf, LINE_CAP)? else {
                 break;
+            };
+            if !fits {
+                continue;
             }
             let Some((x, epoch, _)) = self.parse_line(&buf) else { continue };
             if want_origin {
@@ -415,17 +419,22 @@ impl CsvWatcher {
         let x: f64 = cell(self.x_col)?.parse().ok()?;
         // "nan"/"inf" parse fine but cannot be plotted, and a non-finite x
         // would poison the sorted-x tracking and every range scan built on it.
+        // Checked after scaling: a huge x, or a proportion the command line
+        // does not validate (inf, nan), makes a non-finite x from a finite one.
+        let x = x * self.x_proportion;
         if !x.is_finite() {
             return None;
         }
-        let x = x * self.x_proportion;
 
         // Epoch-time column: a row whose epoch cell is missing or invalid is
         // still plotted; the epoch anchor just waits for the first valid one.
+        // A non-finite epoch is invalid too: as an anchor it would make every
+        // display x of the file non-finite.
         let epoch = self
             .epoch_col
             .and_then(|col| cell(col)?.parse::<f64>().ok())
-            .map(|v| v * self.epoch_proportion);
+            .map(|v| v * self.epoch_proportion)
+            .filter(|e| e.is_finite());
 
         let ys: Vec<Option<f64>> = self
             .y_cols
@@ -472,6 +481,61 @@ pub fn read_header(cfg: &GroupConfig) -> io::Result<Vec<String>> {
 fn trim_newline(line: &[u8]) -> &[u8] {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Skip one line without holding it. Returns its length with the newline;
+/// None when the input ends before a newline (no complete line).
+fn skip_line(reader: &mut impl BufRead) -> io::Result<Option<u64>> {
+    let mut skipped = 0u64;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(None);
+        }
+        match available.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                reader.consume(i + 1);
+                return Ok(Some(skipped + i as u64 + 1));
+            }
+            None => {
+                let n = available.len();
+                reader.consume(n);
+                skipped += n as u64;
+            }
+        }
+    }
+}
+
+/// Read the next line (newline included, if any) into `buf`, holding at most
+/// `cap` bytes. None at the end of the input; Some(false) for a line longer
+/// than `cap`, which is consumed but not held (`buf` is then empty).
+fn read_line_capped(reader: &mut impl BufRead, buf: &mut Vec<u8>, cap: usize) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut fits = true;
+    let mut any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(any.then_some(fits));
+        }
+        any = true;
+        let (used, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (available.len(), false),
+        };
+        if fits {
+            if buf.len() + used <= cap {
+                buf.extend_from_slice(&available[..used]);
+            } else {
+                fits = false;
+                buf.clear();
+            }
+        }
+        reader.consume(used);
+        if done {
+            return Ok(Some(fits));
+        }
+    }
 }
 
 /// Read `n` bytes at `offset` (fewer only at end of file).
@@ -721,6 +785,81 @@ mod tests {
         w.poll(&mut d, 0);
         assert_eq!(xs(&d), [1.0, 2.0]);
         assert!(!w.stale);
+    }
+
+    #[test]
+    fn skip_line_counts_without_holding_and_needs_a_newline() {
+        // A tiny buffer: every line spans several refills
+        let mut r = BufReader::with_capacity(2, &b"abcde\n\nxy"[..]);
+        assert_eq!(skip_line(&mut r).unwrap(), Some(6));
+        assert_eq!(skip_line(&mut r).unwrap(), Some(1));
+        assert_eq!(skip_line(&mut r).unwrap(), None); // "xy": no newline yet
+        assert_eq!(skip_line(&mut r).unwrap(), None);
+    }
+
+    #[test]
+    fn capped_line_read_skips_long_lines_whole() {
+        for capacity in [1, 3, 64] {
+            let mut r = BufReader::with_capacity(capacity, &b"ab\nlonger line\ncd\nend"[..]);
+            let mut buf = Vec::new();
+            assert_eq!(read_line_capped(&mut r, &mut buf, 5).unwrap(), Some(true));
+            assert_eq!(buf, b"ab\n");
+            assert_eq!(read_line_capped(&mut r, &mut buf, 5).unwrap(), Some(false));
+            assert!(buf.is_empty());
+            // The long line was consumed to its end: the next one is whole
+            assert_eq!(read_line_capped(&mut r, &mut buf, 5).unwrap(), Some(true));
+            assert_eq!(buf, b"cd\n");
+            assert_eq!(read_line_capped(&mut r, &mut buf, 5).unwrap(), Some(true));
+            assert_eq!(buf, b"end");
+            assert_eq!(read_line_capped(&mut r, &mut buf, 5).unwrap(), None);
+        }
+    }
+
+    /// The header of a file without any newline is not complete: nothing is
+    /// loaded, and nothing of it is held.
+    #[test]
+    fn a_file_without_newlines_waits_for_its_header() {
+        let t = TempFile::new("no_newline.csv", &vec![b'x'; 300_000]);
+        let (mut w, mut d) = setup(&cfg(&t.0), 100);
+        assert!(!w.poll(&mut d, 0));
+        assert!(w.data_start.is_none());
+        t.append(b"\n1,10\n");
+        assert!(w.poll(&mut d, 0));
+        assert_eq!(rows(&d), [(1.0, Some(10.0))]);
+    }
+
+    /// An over-long line in the skipped head is passed over when looking for
+    /// the origin, like in the backward scan.
+    #[test]
+    fn seeds_skip_over_long_lines_in_the_head() {
+        let mut s = String::from("x,y\n");
+        s.push_str(&"9".repeat(LINE_CAP + 10));
+        s.push_str(",1\n5,50\n6,60\n7,70\n");
+        let t = TempFile::new("long_head.csv", s.as_bytes());
+        let (mut w, mut d) = setup(&cfg(&t.0), 2);
+        w.poll(&mut d, 0);
+        assert_eq!(xs(&d), [6.0, 7.0]);
+        assert_eq!(d.groups[0].origin_x, Some(5.0));
+    }
+
+    /// Scaling can turn a finite cell into a non-finite x or epoch (the
+    /// command line accepts any proportion): such a row / epoch is dropped.
+    #[test]
+    fn values_made_non_finite_by_scaling_are_dropped() {
+        let t = TempFile::new("scaled.csv", b"x,y,e\n1e300,1,5\n2,2,1e300\n3,3,7\n");
+        let mut c = cfg(&t.0);
+        c.x_proportion = 1e10;
+        c.epochtime_col = 3;
+        c.epochtime_proportion = Some(1e10);
+        let (mut w, mut d) = setup(&c, 100);
+        w.poll(&mut d, 0);
+        assert_eq!(xs(&d), [2e10, 3e10]);
+        assert_eq!(d.groups[0].epoch_anchor, Some((3e10, 7e10)));
+
+        c.x_proportion = f64::NAN;
+        let (mut w, mut d) = setup(&c, 100);
+        w.poll(&mut d, 0);
+        assert!(xs(&d).is_empty());
     }
 
     #[test]

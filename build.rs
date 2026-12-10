@@ -28,6 +28,15 @@ fn main() {
     println!("cargo:rerun-if-changed=tail-f_plot.exe.manifest");
     println!("cargo:rustc-env=FULL_VERSION={}", version_str);
 
+    // The DLLs the executable imports are looked up in System32 only
+    // (LOAD_LIBRARY_SEARCH_SYSTEM32), not first in the folder the executable
+    // is in: the portable exe runs from folders like Downloads, where a
+    // planted dwmapi.dll or dxgi.dll would otherwise be loaded. DLLs loaded
+    // by name at run time are covered in `main` (restrict_dll_search).
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
+
     // Windows resource info
     #[cfg(target_os = "windows")]
     {
